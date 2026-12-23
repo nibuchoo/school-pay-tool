@@ -3,7 +3,7 @@
   python pay.py template 空白輸入.xlsx
   python pay.py run 輸入.xlsx 115-11 [-o 結果.xlsx] [--rules rules.toml]
 """
-import argparse, calendar, datetime as dt, re, sys, unicodedata
+import argparse, calendar, datetime as dt, io, re, sys, unicodedata, zipfile
 from collections import defaultdict, namedtuple
 from pathlib import Path
 try:
@@ -31,6 +31,9 @@ REQUIRED = {
 }
 Issue = namedtuple("Issue", "level where msg")   # level: 錯誤 / 提醒
 Line = namedtuple("Line", "book kind sub payer name date period rate note")
+Reg = namedtuple("Reg", "book kind sub payer rows")       # 一份清冊
+Row = namedtuple("Row", "name when count rate amount note")
+F = namedtuple("F", "formula value")                       # Excel 公式與算好的值
 
 
 def norm(v):
@@ -191,6 +194,9 @@ def compute(data, rules, year, month):
         if (s, d, p) in leave: err("代課衝突", f"{at}自己也請假（已計入，請修正）")
         if (s, d, p) in slots: err("代課衝突", f"{at}自己有超鐘點課（都已計入，請修正）")
         if (s, d, p) in teach: err("代課衝突", f"{at}自己有統整課（都已計入，請修正）")
+    for d in school:
+        if d.isoformat() in rules.get("holidays", {}):
+            tip("不上課日", f"{d.month}/{d.day} 是{rules['holidays'][d.isoformat()]}，但「不上課日」沒有登記，目前仍當成上課日計算")
     n = rules["reminders"]["sick_days"]
     for who, ds in sorted(sick.items()):
         run = best = []
@@ -206,6 +212,40 @@ def compute(data, rules, year, month):
     return sorted(lines, key=lambda x: (x.book, x.name, x.note, x.date, x.period)), issues
 
 
+def when(ls):
+    by = defaultdict(list)
+    for x in ls: by[x.date].append(x.period)
+    return "、".join(f"{d.month}/{d.day}({','.join(map(str, sorted(p)))})" for d, p in sorted(by.items()))
+
+
+def registers(lines):
+    """把逐節明細整理成清冊；命令列、Excel、網頁都用這一份。"""
+    order, books = {"代課費": 0, "超鐘點費": 1, "統整主題課費": 2}, defaultdict(list)
+    for x in lines: books[x.book].append(x)
+    out = []
+    for b in sorted(books, key=lambda b: (order[books[b][0].kind], books[b][0].payer, b)):
+        k, g = books[b][0], defaultdict(list)
+        for x in books[b]: g[x.name, x.note, x.rate].append(x)
+        rows = [Row(nm, when(xs), len(xs), rate, len(xs) * rate, note) for (nm, note, rate), xs in sorted(g.items())]
+        out.append(Reg(b, k.kind, k.sub, k.payer, rows))
+    return out
+
+
+def compare(lines, hand_rows):
+    """只比對有填手算的清冊。回傳 [清冊, 姓名, 工具節數, 手算節數, 工具金額, 手算金額, 差額, 結果]"""
+    mine, hand = defaultdict(lambda: [0, 0]), defaultdict(lambda: [0, 0])
+    for x in lines: m = mine[norm(x.book), x.name]; m[0] += 1; m[1] += x.rate
+    for i, r in hand_rows:
+        h = hand[norm(r["清冊"]), norm(r["姓名"])]
+        try: h[0] += float(norm(r["節數"]).replace(",", "")); h[1] += float(norm(r["金額"]).replace(",", ""))
+        except ValueError: raise ValueError(f"手算對照 第{i}列的節數或金額不是數字") from None
+    filled, rows = {b for b, _ in hand}, []
+    for k in sorted(k for k in set(mine) | set(hand) if k[0] in filled):
+        m, h = mine.get(k, [0, 0]), hand.get(k, [0, 0])
+        rows.append([*k, m[0], h[0], m[1], h[1], m[1] - h[1], "相符" if m == h else "不符"])
+    return rows
+
+
 # ---------- 輸出 ----------
 FONT = "標楷體"
 thin = Side(style="thin", color="808080"); BOX = Border(left=thin, right=thin, top=thin, bottom=thin)
@@ -214,7 +254,8 @@ MONEY = "#,##0"
 
 
 def put(ws, r, c, v, bold=False, fill=None, align="center", fmt=None, size=12, box=True):
-    x = ws.cell(r, c, v)
+    x = ws.cell(r, c, v.formula if isinstance(v, F) else v)
+    if isinstance(v, F): ws.parent.cached[ws.title, x.coordinate] = v.value
     x.font = Font(name=FONT, size=size, bold=bold)
     x.alignment = Alignment(horizontal=align, vertical="center", wrap_text=True)
     if box: x.border = BOX
@@ -247,12 +288,6 @@ def table(ws, row, head, rows, left=(), money=(), fills=None):
     return row + 1 + len(rows)
 
 
-def when(ls):
-    by = defaultdict(list)
-    for x in ls: by[x.date].append(x.period)
-    return "、".join(f"{d.month}/{d.day}({','.join(map(str, sorted(p)))})" for d, p in sorted(by.items()))
-
-
 def fit_height(ws, r, text, width):
     units = sum(2 if ord(c) > 255 else 1 for c in text)
     ws.row_dimensions[r].height = max(24, 17 * -(-units // max(1, int(width * .8))) + 7)
@@ -262,47 +297,54 @@ def sheet_name(s):
     return re.sub(r"[\\/*?:\[\]]", "_", s)[:31]
 
 
+def save(wb, out):
+    """存檔並把算好的值寫進公式儲存格，讓手機預覽和 Excel 受保護的檢視也看得到金額。"""
+    wb.calculation.fullCalcOnLoad = True
+    buf = io.BytesIO(); wb.save(buf)
+    vals = {f"xl/worksheets/sheet{i}.xml": {c: v for (t, c), v in wb.cached.items() if t == ws.title} for i, ws in enumerate(wb.worksheets, 1)}
+    with zipfile.ZipFile(buf) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for n in src.namelist():
+            data = src.read(n)
+            if vals.get(n):
+                data = re.sub(r'(<c r="([A-Z]+\d+)"[^>]*><f>[^<]*</f>)<v\s*(?:/>|></v>)',
+                              lambda m: f"{m[1]}<v>{vals[n][m[2]]}</v>", data.decode("utf-8")).encode("utf-8")
+            dst.writestr(n, data)
+
+
 def write(path, lines, issues, data, rules, year, month):
-    wb = Workbook(); roc = f"{year - 1911}年{month}月"; school = rules["school_name"]
-    books = defaultdict(list)
-    for x in lines: books[x.book].append(x)
+    wb = Workbook(); wb.cached = {}; roc = f"{year - 1911}年{month}月"; school = rules["school_name"]
+    regs = registers(lines)
     nerr = sum(i.level == "錯誤" for i in issues)
 
     # 清冊先建，檢查表用公式引用合計
     ws0, ws1 = wb.active, wb.create_sheet("待確認"); ws0.title = "核銷檢查表"
     total_ref = {}
-    order = {"代課費": 0, "超鐘點費": 1, "統整主題課費": 2}
-    names = sorted(books, key=lambda b: (order[books[b][0].kind], books[b][0].payer, b))
-    for b in names:
-        ls, ws = books[b], wb.create_sheet(sheet_name(b))
-        k = ls[0]
+    for k in regs:
+        ws = wb.create_sheet(sheet_name(k.book))
         what = {"代課費": f"代課鐘點費（{k.sub}・{k.payer}）", "超鐘點費": f"超鐘點費（{k.sub}）", "統整主題課費": "統整主題課鐘點費"}[k.kind]
         title(ws, f"{school}{roc}{what}請領清冊", 8)
-        g = defaultdict(list)
-        for x in ls: g[x.name, x.note, x.rate].append(x)
-        r = 3
         for c, h in enumerate(["編號", "姓名", "日期（節次）", "節數", "單價", "金額", "備註", "簽章"], 1): put(ws, 2, c, h, True, HEAD)
-        for i, ((nm, note, rate), xs) in enumerate(sorted(g.items()), 1):
-            txt = when(xs)
-            for c, v in enumerate([i, nm, txt, len(xs), rate, f"=D{r}*E{r}", note, None], 1):
+        for r, x in enumerate(k.rows, 3):
+            for c, v in enumerate([r - 2, x.name, x.when, x.count, x.rate, F(f"=D{r}*E{r}", x.amount), x.note, None], 1):
                 put(ws, r, c, v, align="left" if c == 3 else "center", fmt=MONEY if c in (5, 6) else None)
-            fit_height(ws, r, txt, 46); r += 1
-        for c, v in enumerate(["合計", None, None, f"=SUM(D3:D{r-1})", None, f"=SUM(F3:F{r-1})", None, None], 1):
+            fit_height(ws, r, x.when, 46)
+        r = len(k.rows) + 3; n, amt = sum(x.count for x in k.rows), sum(x.amount for x in k.rows)
+        for c, v in enumerate(["合計", None, None, F(f"=SUM(D3:D{r-1})", n), None, F(f"=SUM(F3:F{r-1})", amt), None, None], 1):
             put(ws, r, c, v, True, fmt=MONEY if c in (4, 6) else None)
         ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=3)
         for c, v in zip((1, 3, 5, 7), ("承辦人", "教務主任", "會計", "校長")): put(ws, r + 2, c, v, align="left", box=False)
-        total_ref[b] = (f"='{ws.title}'!D{r}", f"='{ws.title}'!F{r}")
+        total_ref[k.book] = (F(f"='{ws.title}'!D{r}", n), F(f"='{ws.title}'!F{r}", amt))
         page(ws, [7, 13, 46, 8, 9, 12, 18, 16], 2)
 
     # 核銷檢查表
     title(ws0, f"{school}{roc}鐘點費核銷檢查表", 10)
     msg = f"還有 {nerr} 筆錯誤沒處理，請先看「待確認」，不要送核。" if nerr else "沒有錯誤。提醒事項請看「待確認」。"
     ws0.merge_cells("A2:J2"); put(ws0, 2, 1, msg, True, RED if nerr else YEL, "left")
-    rows = [[books[b][0].kind, b, books[b][0].payer or "—", *total_ref[b], "工具產出"] + ["☐"] * 3 + [None] for b in names]
+    rows = [[k.kind, k.book, k.payer or "—", *total_ref[k.book], "工具產出"] + ["☐"] * 3 + [None] for k in regs]
     rows += [[k, x, "—", None, None, "自行製作"] + ["☐"] * 3 + [None] for k, xs in rules["manual_items"].items() for x in xs]
     end = table(ws0, 3, ["類別", "項目", "付款", "節數", "金額", "來源", "清冊完成", "已送核", "已核銷", "備註"], rows, left=(2,), money=(4, 5))
     for c in range(1, 11):
-        put(ws0, end, c, {1: "工具產出合計", 4: f"=SUM(D4:D{end-1})", 5: f"=SUM(E4:E{end-1})"}.get(c), True, fmt=MONEY if c in (4, 5) else None)
+        put(ws0, end, c, {1: "工具產出合計", 4: F(f"=SUM(D4:D{end-1})", len(lines)), 5: F(f"=SUM(E4:E{end-1})", sum(x.rate for x in lines))}.get(c), True, fmt=MONEY if c in (4, 5) else None)
     ws0.merge_cells(start_row=end, start_column=1, end_row=end, end_column=3)
     dv = DataValidation(type="list", formula1='"☐,☑,本月無"'); ws0.add_data_validation(dv); dv.add(f"G4:I{end-1}")
     page(ws0, [16, 26, 8, 8, 12, 12, 11, 10, 10, 18], 3)
@@ -320,7 +362,7 @@ def write(path, lines, issues, data, rules, year, month):
     kinds = ["代課費", "超鐘點費", "統整主題課費"]; per = defaultdict(lambda: defaultdict(int))
     for x in lines: per[x.name][x.kind] += x.rate; per[x.name]["n"] += 1
     table(ws, 2, ["姓名", "總節數", *kinds, "合計"],
-          [[n, v["n"], *[v[k] for k in kinds], f"=SUM(C{r}:E{r})"] for r, (n, v) in enumerate(sorted(per.items()), 3)], money=(3, 4, 5, 6))
+          [[n, v["n"], *[v[k] for k in kinds], F(f"=SUM(C{r}:E{r})", sum(v[k] for k in kinds))] for r, (n, v) in enumerate(sorted(per.items()), 3)], money=(3, 4, 5, 6))
     page(ws, [16, 10, 14, 14, 16, 14], 2, False)
     owe = defaultdict(list)
     for x in lines:
@@ -334,27 +376,17 @@ def write(path, lines, issues, data, rules, year, month):
     # 手算對照
     bad = None
     if data["手算對照"]:
-        mine, hand = defaultdict(lambda: [0, 0]), defaultdict(lambda: [0, 0])
-        for x in lines: m = mine[norm(x.book), x.name]; m[0] += 1; m[1] += x.rate
-        for i, r in data["手算對照"]:
-            h = hand[norm(r["清冊"]), norm(r["姓名"])]
-            try: h[0] += float(r["節數"]); h[1] += float(r["金額"])
-            except (TypeError, ValueError): raise ValueError(f"手算對照 第{i}列的節數或金額不是數字")
-        rows, fills, bad = [], [], 0
-        filled = {b for b, _ in hand}          # 只比對有填手算的清冊
-        for k in sorted(k for k in set(mine) | set(hand) if k[0] in filled):
-            m, h = mine.get(k, [0, 0]), hand.get(k, [0, 0]); same = m[0] == h[0] and m[1] == h[1]
-            bad += not same
-            rows.append([*k, m[0], h[0], m[1], h[1], m[1] - h[1], "相符" if same else "不符"]); fills.append(None if same else RED)
+        rows = compare(lines, data["手算對照"]); bad = sum(r[-1] == "不符" for r in rows)
+        fills = [RED if r[-1] == "不符" else None for r in rows]
         ws = wb.create_sheet("對帳結果", 2); title(ws, f"{roc}工具與手算對帳：{bad} 筆不符（只列有填手算的清冊）", 8)
         table(ws, 2, ["清冊", "姓名", "工具節數", "手算節數", "工具金額", "手算金額", "差額", "結果"], rows, left=(1,), money=(5, 6, 7), fills=fills)
         page(ws, [28, 14, 11, 11, 12, 12, 10, 10], 2)
-    wb.save(path)
+    save(wb, path)
     return nerr, bad
 
 
 def template(path, rules, sample=None):
-    wb = Workbook(); wb.remove(wb.active)
+    wb = Workbook(); wb.cached = {}; wb.remove(wb.active)
     tips = {
         "代課紀錄": "一列一位老師一天。節次只寫實際有課的節，例如 1,2,5 或 1-3。「指定付款」平常留空，要推翻預設時才填公付或自付。",
         "超鐘點課表": "每位老師固定的超鐘點節次。學期中異動才需要填起日、迄日。",

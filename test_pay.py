@@ -48,6 +48,16 @@ class T(unittest.TestCase):
     def test_swap(self):
         l, i = go([("11/3", "甲", "自行調課", "事假", "1,5")], [("甲", "二", "5", "教育部")])
         self.assertEqual(tot(l), {("超鐘點-教育部", "甲"): 1620}); self.assertEqual(errs(i), []); self.assertEqual(len(i), 1)
+    def test_national_holiday_reminder(self):    # 2026/12/25 週五；12 月有 4 個週五
+        l, i = go(ot=[("甲", "五", "1", "教育部")], m=12); self.assertEqual(len(l), 4); self.assertEqual([x.where for x in i], ["不上課日"])
+        l, i = go(ot=[("甲", "五", "1", "教育部")], off=[("2026-12-25", "")], m=12); self.assertEqual(len(l), 3); self.assertEqual(i, [])
+    def test_cached_values(self):                # 不經 Excel 重算也讀得到金額
+        import io; from openpyxl import load_workbook
+        d = {k: [] for k in pay.SHEETS}; d["代課紀錄"] = [(3, dict(zip(pay.SHEETS["代課紀錄"], ("11/3", "甲", "乙", "公假", "1,2"))))]
+        d["手算對照"] = [(3, {"清冊": "代課-公假(公付)", "姓名": "乙", "節數": 2, "金額": "810"})]
+        l, i = pay.compute(d, R, 2026, 11); b = io.BytesIO(); self.assertEqual(pay.write(b, l, i, d, R, 2026, 11), (0, 0))
+        w = load_workbook(b, data_only=True); self.assertEqual([w["代課-公假(公付)"][c].value for c in ("F3", "D4", "F4")], [810, 2, 810])
+        self.assertEqual(w["核銷檢查表"]["E4"].value, 810); self.assertEqual(w["個人彙總"]["F3"].value, 810)
     def test_fund_rate(self):
         r = copy.deepcopy(R); r["overtime_rates"]["薪傳"] = 500
         self.assertEqual(tot(go(ot=[("甲", "二", "1", "薪傳")], rules=r)[0]), {("超鐘點-薪傳", "甲"): 2000})

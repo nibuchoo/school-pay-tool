@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data:; form-action 'none'; base-uri 'none'">
+<meta name="description" content="填請假代課和超鐘點，算出每月鐘點費並產生請領清冊。資料只在你的裝置上計算。">
+<title>每月鐘點費核銷</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='3' width='26' height='26' rx='3' fill='none' stroke='%23b3261e' stroke-width='3'/%3E%3Cpath d='M9 16l5 5 9-10' fill='none' stroke='%23b3261e' stroke-width='3'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="web/style.css?v=1">
+</head>
+<body>
+<header class="top">
+  <h1>每月鐘點費核銷</h1>
+  <p class="privacy">資料只在這台裝置上計算，不會上傳，關掉網頁就清除。</p>
+  <div class="setup">
+    <label>學校名稱 <input id="school" type="text" placeholder="例如：○○國小" autocomplete="off"></label>
+    <label>結算月份
+      <span class="month"><select id="year" aria-label="民國年"></select><select id="month" aria-label="月"></select></span></label>
+    <button type="button" class="link" id="openRules">單價與公付、自付設定</button>
+  </div>
+</header>
+
+<main>
+  <section aria-labelledby="h-data">
+    <div class="bar">
+      <h2 id="h-data">填資料</h2>
+      <div class="files">
+        <button type="button" id="upload">從 Excel 匯入</button>
+        <button type="button" id="saveInput">存成 Excel</button>
+        <button type="button" id="blank">下載空白表格</button>
+        <button type="button" id="sample">看範例</button>
+        <input type="file" id="file" accept=".xlsx" hidden>
+      </div>
+    </div>
+    <div class="tabs" role="tablist" aria-label="資料種類"></div>
+    <div class="sheet" id="panel" role="tabpanel" tabindex="-1">
+      <p class="tip" id="tip"></p>
+      <div id="grid"></div>
+      <div class="under"><button type="button" id="addRow">加一列</button><button type="button" id="addHoliday" hidden>帶入這個月的國定假日</button><button type="button" class="link" id="clearSheet">清空這一頁</button></div>
+    </div>
+  </section>
+
+  <div class="go"><button type="button" class="primary" id="calc">計算</button><p id="status" role="status"></p></div>
+
+  <section id="result" hidden aria-labelledby="h-result" tabindex="-1"></section>
+</main>
+
+<footer>
+  <p>單價與公付、自付規則請以學校和教育局的規定為準。送核前請人工核對一次。</p>
+  <p><a href="https://github.com/nibuchoo/school-pay-tool">程式原始碼</a></p>
+</footer>
+
+<dialog id="rules" aria-labelledby="h-rules"><form method="dialog">
+  <h2 id="h-rules">單價與公付、自付設定</h2>
+  <p>設定會記在這台裝置的瀏覽器，不含任何人名。</p>
+  <div id="rulesBody"></div>
+  <div class="under"><button class="primary" value="ok">儲存設定</button><button type="button" class="link" id="resetRules">恢復預設值</button><button type="button" class="link" id="closeRules">取消</button></div>
+</form></dialog>
+<noscript><p class="fatal">這個網頁需要開啟 JavaScript 才能使用。</p></noscript>
+<script type="module" src="web/app.js?v=1"></script>
+</body>
+</html>
